@@ -263,12 +263,16 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
 
     auto push_event = [&](const std::string& actor, const std::string& action, const std::string& detail) {
         std::lock_guard<std::mutex> lk(log_mu);
+        const int occupied = static_cast<int>(buffer.size());
         events.push_back({
             {"step", seq++},
             {"actor", actor},
             {"action", action},
             {"detail", detail},
-            {"buffer", static_cast<int>(buffer.size())},
+            {"buffer", occupied},
+            {"mutex", 1},
+            {"empty", cap - occupied},
+            {"full", occupied},
         });
     };
 
@@ -326,6 +330,13 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
     const bool balanced = (nprod * items_prod == ncons * items_cons);
     const bool completed = !producer_aborted.load() && !consumer_aborted.load() && buffer.empty();
 
+    // La GUI dibuja la ocupación del buffer y los semáforos; el modo realtime
+    // también debe exponerlos para no dejar el gráfico vacío.
+    nlohmann::json occupancy = nlohmann::json::array();
+    for (const auto& e : events) {
+        occupancy.push_back({{"step", e["step"]}, {"buffer", e["buffer"]}});
+    }
+
     nlohmann::json out;
     out["module"] = "sync";
     out["problem"] = "producer-consumer";
@@ -334,6 +345,13 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
     out["producers"] = nprod;
     out["consumers"] = ncons;
     out["events"] = events;
+    out["occupancy"] = occupancy;
+    out["final"] = {
+        {"mutex", 1},
+        {"empty", cap - static_cast<int>(buffer.size())},
+        {"full", static_cast<int>(buffer.size())},
+        {"buffer", static_cast<int>(buffer.size())},
+    };
     out["invariants"] = {
         {"no_overflow", !overflow},
         {"no_underflow", !underflow},
