@@ -22,9 +22,9 @@
 | Integrante | Rol | Responsabilidad principal | Evidencia |
 |---|---|---|---|
 | devRMQ (GitHub) | Arquitectura y núcleo | Diseño general, integración del SO, planificación y memoria | Commits del repositorio |
-| _(completar)_ | Sincronización y E/S | Módulos 2 y 4, pruebas de semáforos y archivos | Commits / pruebas |
-| _(completar)_ | Seguridad y distribuidos | Módulos 5 y 6, cifrado, ACL, Lamport/Bully | Commits / pruebas |
-| _(completar)_ | GUI y documentación | Pestañas, análisis comparativo, manual e informe | Commits / documentos |
+| Morales Quispe Rodrigo (devRMQ) | Sincronización y E/S | Módulos 2 y 4, pruebas de semáforos y archivos | Commits / pruebas |
+| Luna Roca Fabrizio Santiago| Seguridad y distribuidos | Módulos 5 y 6, cifrado, ACL, Lamport/Bully | Commits / pruebas |
+| Romani Cuyo Gabriel Alberto | GUI y documentación | Pestañas, análisis comparativo, manual e informe | Commits / documentos |
 
 Responsabilidades transversales: revisión cruzada de pruebas, verificación de resultados clásicos y preparación de la sustentación.
 
