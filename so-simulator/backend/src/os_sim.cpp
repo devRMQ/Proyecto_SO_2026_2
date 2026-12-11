@@ -10,7 +10,18 @@ namespace {
 
 using json = nlohmann::json;
 
-enum class St { NEW, JOB_WAIT, READY, RUNNING, BLOCKED_PF, BLOCKED_SEM, TERMINATED, REJECTED };
+enum class St {
+    NEW,
+    JOB_WAIT,
+    READY,
+    RUNNING,
+    BLOCKED_PF,
+    BLOCKED_SEM,
+    BLOCKED_IO,
+    TERMINATED,
+    REJECTED,
+    SEC_DENIED
+};
 
 const char* st_str(St s) {
     switch (s) {
@@ -20,8 +31,10 @@ const char* st_str(St s) {
         case St::RUNNING: return "RUNNING";
         case St::BLOCKED_PF: return "BLOCKED_PF";
         case St::BLOCKED_SEM: return "BLOCKED_SEM";
+        case St::BLOCKED_IO: return "BLOCKED_IO";
         case St::TERMINATED: return "TERMINATED";
         case St::REJECTED: return "REJECTED";
+        case St::SEC_DENIED: return "SEC_DENIED";
     }
     return "?";
 }
@@ -48,10 +61,15 @@ struct Proc {
     int quantum_used = 0;
     int first_run = -1;
     int finish = -1;
-    int ready_ticks = 0, pf_ticks = 0, sem_ticks = 0, mem_ticks = 0;
+    int ready_ticks = 0, pf_ticks = 0, sem_ticks = 0, mem_ticks = 0, io_ticks = 0;
     int faults = 0, mem_refs = 0;
     int refs_done = 0;      // índice dentro de su cadena de referencias
     int pf_timer = 0;
+    int io_timer = 0;
+    int cpu_since_io = 0;
+    int io_ops = 0;
+    int rpc_ops = 0;
+    bool sec_checked = false;
     bool granted = false;   // semáforo concedido por signal() (handoff)
     std::string blocked_on;
     std::vector<int> refs;
@@ -170,6 +188,20 @@ struct Engine {
     bool sync_on = false;
     bool deadlock = false;
 
+    // Integración Módulos 4, 5 y 6
+    bool io_on = false;
+    int total_io_ops = 0;
+    int io_irqs = 0;
+    int io_cpu_overhead = 0;
+
+    bool sec_on = false;
+    int sec_allowed = 0;
+    int sec_denied = 0;
+
+    bool dist_on = false;
+    std::vector<int> lamport_clocks;
+    int dist_messages = 0;
+
     int ctx_switches = 0, cpu_busy = 0;
     long long frag_sum = 0;
     int frag_samples = 0;
@@ -199,6 +231,9 @@ struct Engine {
                 p.refs = gen_refs(d.pid, p.d.pages, p.d.burst);
             }
             if (d.role != ProcRole::NORMAL) sync_on = true;
+            if (d.io_every > 0 && d.io_duration > 0) io_on = true;
+            if (!d.resource.empty() || cfg.security_enforce) sec_on = true;
+            if (d.remote_node >= 0) dist_on = true;
             P.push_back(p);
         }
         if (cfg.mem_mode == MemMode::CONTIGUOUS) cm.init(cfg.total_memory, cfg.strategy);
@@ -206,6 +241,7 @@ struct Engine {
         empty_s.value = std::max(1, cfg.buffer_size);
         full_s.value = 0;
         mutex.value = 1;
+        lamport_clocks.assign(std::max(2, cfg.cluster_nodes), 0);
     }
 
     // ------------------------------------------------ memoria
@@ -219,9 +255,38 @@ struct Engine {
         ready.push_back(i);
     }
 
+    bool authorize_process(int i) {
+        Proc& p = P[i];
+        if (p.sec_checked) return true;
+        p.sec_checked = true;
+        if (p.d.resource.empty()) return true;
+        if (p.d.owner == "root" || p.d.owner == "admin") {
+            sec_allowed++;
+            ev("ACL OK: " + nm(i) + " (" + p.d.owner + ") accede a " + p.d.resource);
+            return true;
+        }
+        char need = (p.d.access_op == "write") ? 'w' : (p.d.access_op == "execute") ? 'x' : 'r';
+        for (const auto& rule : cfg.acl) {
+            if (rule.resource == p.d.resource && rule.subject == p.d.owner &&
+                rule.perms.find(need) != std::string::npos) {
+                sec_allowed++;
+                ev("ACL OK: " + nm(i) + " (" + p.d.owner + ") → " + p.d.resource);
+                return true;
+            }
+        }
+        sec_denied++;
+        p.st = St::SEC_DENIED;
+        p.finish = t;
+        ev("SEGURIDAD DENEGADA: " + nm(i) + " (" + p.d.owner + ") sin permiso '" +
+           p.d.access_op + "' en " + p.d.resource);
+        free_memory(i);
+        return false;
+    }
+
     void admit(int i) {
         Proc& p = P[i];
         if (cfg.mem_mode == MemMode::PAGED) {
+            if (!authorize_process(i)) return;
             ev(nm(i) + " llega y pasa a READY (" + std::to_string(p.d.pages) + " páginas virtuales)");
             make_ready(i);
             return;
@@ -234,6 +299,10 @@ struct Engine {
             return;
         }
         if (cm.alloc(p.d.pid, p.d.mem_size)) {
+            if (!authorize_process(i)) {
+                if (cfg.mem_mode == MemMode::CONTIGUOUS) retry_jobs();
+                return;
+            }
             ev(nm(i) + " obtiene " + std::to_string(p.d.mem_size) + " u. de memoria → READY");
             make_ready(i);
         } else {
@@ -249,6 +318,10 @@ struct Engine {
         for (auto it = job_q.begin(); it != job_q.end();) {
             int i = *it;
             if (cm.alloc(P[i].d.pid, P[i].d.mem_size)) {
+                if (!authorize_process(i)) {
+                    it = job_q.erase(it);
+                    continue;
+                }
                 ev(nm(i) + " sale de la cola de trabajos: memoria asignada → READY");
                 make_ready(i);
                 it = job_q.erase(it);
@@ -340,6 +413,26 @@ struct Engine {
         make_ready(w);
     }
 
+    void trigger_remote_rpc(int i) {
+        Proc& p = P[i];
+        if (p.d.remote_node < 0) return;
+        int dst = p.d.remote_node % (int)lamport_clocks.size();
+        if (dst == 0 && lamport_clocks.size() > 1) dst = 1;
+        lamport_clocks[0]++;
+        int send_ts = lamport_clocks[0];
+        lamport_clocks[dst] = std::max(lamport_clocks[dst], send_ts) + 1;
+        int recv_ts = lamport_clocks[dst];
+        if (p.d.remote_op == "rpc") {
+            lamport_clocks[dst]++;
+            lamport_clocks[0] = std::max(lamport_clocks[0], lamport_clocks[dst]) + 1;
+        }
+        p.rpc_ops++;
+        dist_messages++;
+        ev("DIST [" + p.d.remote_op + "]: " + nm(i) + " Nodo-0 → Nodo-" + std::to_string(dst) +
+           " (Lamport L0=" + std::to_string(lamport_clocks[0]) + ", L" + std::to_string(dst) + "=" +
+           std::to_string(recv_ts) + ")");
+    }
+
     // Ejecuta el proceso en CPU durante este tick. Devuelve true si consumió el tick.
     bool execute(int i) {
         Proc& p = P[i];
@@ -386,10 +479,14 @@ struct Engine {
             mutex.value = 1;
             wake(prod ? full_s : empty_s, prod ? "full" : "empty");
         }
+
         p.remaining--;
         p.refs_done++;
         p.quantum_used++;
+        p.cpu_since_io++;
+
         if (p.remaining == 0) {
+            trigger_remote_rpc(i);
             p.st = St::TERMINATED;
             p.finish = t + 1;
             ev(nm(i) + " TERMINA");
@@ -398,13 +495,36 @@ struct Engine {
                 retry_jobs();
             }
             running = -1;
+            return true;
         }
+
+        // Módulo 4: Solicitud periódica de E/S si el proceso aún tiene trabajo pendiente
+        if (p.d.io_every > 0 && p.d.io_duration > 0 && p.cpu_since_io >= p.d.io_every) {
+            p.cpu_since_io = 0;
+            p.st = St::BLOCKED_IO;
+            p.io_timer = p.d.io_duration;
+            p.io_ops++;
+            total_io_ops++;
+            if (cfg.io_mode == "polling") {
+                io_cpu_overhead += p.d.io_duration;
+            } else if (cfg.io_mode == "interrupt") {
+                io_irqs += p.d.io_duration;
+                io_cpu_overhead += std::max(1, p.d.io_duration / 2);
+            } else {
+                io_irqs += 1;  // DMA: 1 sola interrupción al finalizar
+                io_cpu_overhead += 1;
+            }
+            ev("E/S [" + cfg.io_mode + "]: " + nm(i) + " bloqueado en " + p.d.io_device +
+               " (" + std::to_string(p.d.io_duration) + " ticks)");
+            running = -1;
+        }
+
         return true;
     }
 
     bool all_done() const {
         for (const auto& p : P)
-            if (p.st != St::TERMINATED && p.st != St::REJECTED) return false;
+            if (p.st != St::TERMINATED && p.st != St::REJECTED && p.st != St::SEC_DENIED) return false;
         return true;
     }
 
@@ -413,21 +533,23 @@ struct Engine {
         f["tick"] = t;
         f["cpu"] = cpu_pid;
         f["running"] = running >= 0 ? P[running].d.pid : -1;
-        json rq = json::array(), pf = json::array(), sm = json::array(), jq = json::array();
+        json rq = json::array(), pf = json::array(), sm = json::array(), jq = json::array(), ioq = json::array();
         for (int i : ready) rq.push_back(P[i].d.pid);
         for (const auto& p : P) {
             if (p.st == St::BLOCKED_PF) pf.push_back(p.d.pid);
             if (p.st == St::BLOCKED_SEM) sm.push_back({{"pid", p.d.pid}, {"sem", p.blocked_on}});
+            if (p.st == St::BLOCKED_IO) ioq.push_back({{"pid", p.d.pid}, {"device", p.d.io_device}, {"remaining", p.io_timer}});
         }
         for (int i : job_q) jq.push_back(P[i].d.pid);
         f["ready"] = rq;
         f["blocked_pf"] = pf;
         f["blocked_sem"] = sm;
+        f["blocked_io"] = ioq;
         f["job_queue"] = jq;
         json ps = json::array();
         for (const auto& p : P)
             ps.push_back({{"pid", p.d.pid}, {"state", st_str(p.st)}, {"remaining", p.remaining},
-                          {"faults", p.faults}});
+                          {"faults", p.faults}, {"io_ops", p.io_ops}, {"rpc_ops", p.rpc_ops}});
         f["procs"] = ps;
         json m;
         if (cfg.mem_mode == MemMode::CONTIGUOUS) {
@@ -446,6 +568,8 @@ struct Engine {
         if (sync_on)
             f["sync"] = {{"mutex", mutex.value}, {"empty", empty_s.value}, {"full", full_s.value},
                          {"buffer", buffer}, {"capacity", cfg.buffer_size}};
+        if (dist_on)
+            f["lamport_clocks"] = lamport_clocks;
         f["events"] = tick_events;
         return f;
     }
@@ -459,13 +583,18 @@ struct Engine {
                 if (P[i].st == St::NEW && P[i].d.arrival <= t) admit(i);
             // 2. cola de trabajos (memoria contigua)
             if (cfg.mem_mode == MemMode::CONTIGUOUS && !job_q.empty()) retry_jobs();
-            // 3. temporizadores de fallo de página
-            for (int i = 0; i < (int)P.size(); ++i)
+            // 3. temporizadores de fallo de página y E/S (Módulo 4)
+            for (int i = 0; i < (int)P.size(); ++i) {
                 if (P[i].st == St::BLOCKED_PF && --P[i].pf_timer <= 0) {
                     for (auto& f : fr) if (f.pid == P[i].d.pid && f.loading) f.loading = false;
                     ev(nm(i) + ": página cargada → READY");
                     make_ready(i);
                 }
+                if (P[i].st == St::BLOCKED_IO && --P[i].io_timer <= 0) {
+                    ev("E/S completada (" + P[i].d.io_device + "): " + nm(i) + " → READY");
+                    make_ready(i);
+                }
+            }
             // 4. expropiación
             if (should_preempt()) {
                 ev(nm(running) + " expropiado");
@@ -503,6 +632,7 @@ struct Engine {
                 else if (start_st[i] == St::BLOCKED_PF) P[i].pf_ticks++;
                 else if (start_st[i] == St::BLOCKED_SEM) P[i].sem_ticks++;
                 else if (start_st[i] == St::JOB_WAIT) P[i].mem_ticks++;
+                else if (start_st[i] == St::BLOCKED_IO) P[i].io_ticks++;
             }
             // 8. fin de quantum (RR)
             if (running >= 0 && cfg.algorithm == SchedulerAlgo::RR && P[running].quantum_used >= cfg.quantum) {
@@ -524,7 +654,7 @@ struct Engine {
                 bool future = false, timers = false, blocked = false;
                 for (const auto& p : P) {
                     if (p.st == St::NEW) future = true;
-                    if (p.st == St::BLOCKED_PF) timers = true;
+                    if (p.st == St::BLOCKED_PF || p.st == St::BLOCKED_IO) timers = true;
                     if (p.st == St::BLOCKED_SEM) blocked = true;
                 }
                 if (!future && !timers && (blocked || !job_q.empty())) {
@@ -562,6 +692,9 @@ json metrics_of(const Engine& e) {
     m["page_faults"] = e.total_faults;
     m["mem_refs"] = e.total_refs;
     m["fault_rate"] = e.total_refs ? 100.0 * e.total_faults / e.total_refs : 0.0;
+    m["io_operations"] = e.total_io_ops;
+    m["security_violations"] = e.sec_denied;
+    m["distributed_messages"] = e.dist_messages;
     return m;
 }
 
@@ -576,7 +709,8 @@ json simulate(const OsConfig& cfg, bool record) {
         {"mem_mode", cfg.mem_mode == MemMode::PAGED ? "paged" : "contiguous"},
         {"total_memory", cfg.total_memory}, {"strategy", strategyToString(cfg.strategy)},
         {"frames", cfg.frames}, {"replacement", replaceToString(cfg.replacement)},
-        {"pf_penalty", cfg.pf_penalty}, {"buffer_size", cfg.buffer_size}};
+        {"pf_penalty", cfg.pf_penalty}, {"buffer_size", cfg.buffer_size},
+        {"io_mode", cfg.io_mode}, {"cluster_nodes", (int)e.lamport_clocks.size()}};
     out["metrics"] = metrics_of(e);
     out["deadlock"] = e.deadlock;
     out["timeout"] = !e.all_done() && !e.deadlock;
@@ -587,10 +721,13 @@ json simulate(const OsConfig& cfg, bool record) {
         procs.push_back({{"pid", p.d.pid}, {"name", p.d.name}, {"arrival", p.d.arrival}, {"burst", p.d.burst},
                          {"priority", p.d.priority}, {"threads", p.d.threads}, {"parent_pid", p.d.parent_pid},
                          {"role", role_str(p.d.role)}, {"mem_size", p.d.mem_size}, {"pages", p.d.pages},
+                         {"owner", p.d.owner}, {"resource", p.d.resource}, {"remote_node", p.d.remote_node},
                          {"state", st_str(p.st)}, {"start", p.first_run}, {"finish", p.finish},
                          {"waiting", p.ready_ticks}, {"response", p.first_run >= 0 ? p.first_run - p.d.arrival : -1},
                          {"turnaround", turn}, {"blocked_pf", p.pf_ticks}, {"blocked_sem", p.sem_ticks},
-                         {"mem_wait", p.mem_ticks}, {"page_faults", p.faults}, {"mem_refs", p.mem_refs}});
+                         {"blocked_io", p.io_ticks}, {"mem_wait", p.mem_ticks},
+                         {"page_faults", p.faults}, {"mem_refs", p.mem_refs},
+                         {"io_ops", p.io_ops}, {"rpc_ops", p.rpc_ops}});
     }
     out["processes"] = procs;
 
@@ -639,6 +776,25 @@ json simulate(const OsConfig& cfg, bool record) {
     }
     out["sync"] = sy;
 
+    out["io"] = {
+        {"enabled", e.io_on},
+        {"mode", cfg.io_mode},
+        {"total_operations", e.total_io_ops},
+        {"interrupts", e.io_irqs},
+        {"cpu_overhead_ticks", e.io_cpu_overhead}
+    };
+    out["security"] = {
+        {"enabled", e.sec_on},
+        {"allowed", e.sec_allowed},
+        {"denied", e.sec_denied}
+    };
+    out["distributed"] = {
+        {"enabled", e.dist_on},
+        {"nodes", (int)e.lamport_clocks.size()},
+        {"messages_sent", e.dist_messages},
+        {"lamport_clocks", e.lamport_clocks}
+    };
+
     if (record) {
         out["frames"] = e.frames;
         out["log"] = e.log;
@@ -665,6 +821,26 @@ OsConfig parse_os_section(const json& j) {
     c.buffer_size = std::max(1, jget<int>(sy, "buffer_size", 3));
     c.max_ticks = std::max(1, jget<int>(j, "max_ticks", 3000));
     c.compare = jget<bool>(j, "compare", false);
+
+    // Opciones de Módulos 4, 5 y 6 integrados
+    json io_sec = j.contains("io") ? j["io"] : json::object();
+    c.io_mode = jget<std::string>(io_sec, "mode", "dma");
+
+    json sec = j.contains("security") ? j["security"] : json::object();
+    c.security_enforce = jget<bool>(sec, "enforce", false);
+    if (sec.contains("acl") && sec["acl"].is_array()) {
+        for (const auto& rj : sec["acl"]) {
+            c.acl.push_back({
+                jget<std::string>(rj, "resource", ""),
+                jget<std::string>(rj, "subject", ""),
+                jget<std::string>(rj, "permissions", "r--")
+            });
+        }
+    }
+
+    json dist = j.contains("distributed") ? j["distributed"] : json::object();
+    c.cluster_nodes = std::max(2, jget<int>(dist, "nodes", 3));
+
     if (j.contains("processes") && j["processes"].is_array()) {
         int auto_pid = 1;
         for (const auto& p : j["processes"]) {
@@ -682,6 +858,16 @@ OsConfig parse_os_section(const json& j) {
             d.role = role == "producer" ? ProcRole::PRODUCER : role == "consumer" ? ProcRole::CONSUMER : ProcRole::NORMAL;
             if (p.contains("refs") && p["refs"].is_array())
                 for (const auto& r : p["refs"]) d.refs.push_back(r.get<int>());
+
+            d.io_every = std::max(0, jget<int>(p, "io_every", 0));
+            d.io_duration = std::max(0, jget<int>(p, "io_duration", 0));
+            d.io_device = jget<std::string>(p, "io_device", "disk");
+            d.owner = jget<std::string>(p, "owner", "root");
+            d.resource = jget<std::string>(p, "resource", "");
+            d.access_op = jget<std::string>(p, "access_op", "read");
+            d.remote_node = jget<int>(p, "remote_node", -1);
+            d.remote_op = jget<std::string>(p, "remote_op", "rpc");
+
             c.processes.push_back(d);
             auto_pid = std::max(auto_pid, d.pid) + 1;
         }

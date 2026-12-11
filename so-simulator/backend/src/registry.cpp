@@ -46,6 +46,7 @@ nlohmann::json pending_result(const std::string& id, int number, const std::stri
 
 void register_os_module();
 void register_schedule_module();
+void register_processes_module();
 void register_sync_module();
 void register_memory_module();
 void register_io_module();
@@ -57,6 +58,7 @@ void register_all_modules() {
     if (done) return;
     register_os_module();
     register_schedule_module();
+    register_processes_module();
     register_sync_module();
     register_memory_module();
     register_io_module();

@@ -17,11 +17,12 @@ int main(int argc, char* argv[]) {
         else if (arg == "--stdout") to_stdout = true;
         else if (arg == "-h" || arg == "--help") {
             std::cout
-                << "SO-Sim — núcleo C++ (módulos 1-3 + SO integrado)\n"
+                << "SO-Sim — núcleo C++ (módulos 1-6 + SO integrado)\n"
                 << "Uso: sosim -i input.json -o output.json [opciones]\n"
                 << "  -i, --input <file>    JSON de escenario\n"
                 << "  -o, --output <file>   JSON de resultados\n"
-                << "  -m, --module <name>   schedule | sync | memory | os | all\n"
+                << "  -m, --module <name>   processes | schedule | sync | memory | io | security |\n"
+                << "                        distributed | os | all\n"
                 << "  --stdout              imprime JSON en stdout\n";
             return 0;
         }

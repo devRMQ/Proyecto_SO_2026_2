@@ -1,6 +1,7 @@
 #include "sync_sim.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -237,6 +238,8 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
     const int cap = std::max(1, cfg.buffer_size);
     const int nprod = std::max(1, cfg.producers);
     const int ncons = std::max(1, cfg.consumers);
+    const int items_prod = std::max(0, cfg.items_per_producer);
+    const int items_cons = std::max(0, cfg.items_per_consumer);
 
     std::mutex log_mu;
     std::mutex buf_mu;
@@ -244,10 +247,19 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
     std::condition_variable cv_full;
     std::deque<int> buffer;
     int next_item = 1;
+    int produced = 0;
+    int consumed = 0;
     nlohmann::json events = nlohmann::json::array();
     int seq = 0;
     bool overflow = false;
     bool underflow = false;
+
+    // Evitan que un escenario desbalanceado (más ítems producidos que consumidos,
+    // o viceversa) deje hilos esperando para siempre.
+    std::atomic<int> producers_active{nprod};
+    std::atomic<int> consumers_active{ncons};
+    std::atomic<bool> producer_aborted{false};
+    std::atomic<bool> consumer_aborted{false};
 
     auto push_event = [&](const std::string& actor, const std::string& action, const std::string& detail) {
         std::lock_guard<std::mutex> lk(log_mu);
@@ -262,36 +274,57 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
 
     auto producer = [&](int id) {
         const std::string name = "P" + std::to_string(id);
-        for (int i = 0; i < cfg.items_per_producer; ++i) {
+        for (int i = 0; i < items_prod; ++i) {
             std::unique_lock<std::mutex> lk(buf_mu);
-            cv_empty.wait(lk, [&] { return static_cast<int>(buffer.size()) < cap; });
+            cv_empty.wait(lk, [&] {
+                return static_cast<int>(buffer.size()) < cap || consumers_active.load() == 0;
+            });
+            if (consumers_active.load() == 0) {
+                producer_aborted = true;
+                push_event(name, "ABORT", "no quedan consumidores activos");
+                break;
+            }
             if (static_cast<int>(buffer.size()) >= cap) overflow = true;
             int item = next_item++;
             buffer.push_back(item);
+            produced++;
             push_event(name, "PRODUCE", "item=" + std::to_string(item));
             lk.unlock();
             cv_full.notify_one();
         }
+        if (--producers_active == 0) cv_full.notify_all();
     };
 
     auto consumer = [&](int id) {
         const std::string name = "C" + std::to_string(id);
-        for (int i = 0; i < cfg.items_per_consumer; ++i) {
+        for (int i = 0; i < items_cons; ++i) {
             std::unique_lock<std::mutex> lk(buf_mu);
-            cv_full.wait(lk, [&] { return !buffer.empty(); });
+            cv_full.wait(lk, [&] {
+                return !buffer.empty() || producers_active.load() == 0;
+            });
+            if (buffer.empty() && producers_active.load() == 0) {
+                consumer_aborted = true;
+                push_event(name, "ABORT", "no quedan productores activos");
+                break;
+            }
             if (buffer.empty()) underflow = true;
             int item = buffer.front();
             buffer.pop_front();
+            consumed++;
             push_event(name, "CONSUME", "item=" + std::to_string(item));
             lk.unlock();
             cv_empty.notify_one();
         }
+        if (--consumers_active == 0) cv_empty.notify_all();
     };
 
     std::vector<std::thread> threads;
     for (int i = 1; i <= nprod; ++i) threads.emplace_back(producer, i);
     for (int i = 1; i <= ncons; ++i) threads.emplace_back(consumer, i);
     for (auto& t : threads) t.join();
+
+    const bool balanced = (nprod * items_prod == ncons * items_cons);
+    const bool completed = !producer_aborted.load() && !consumer_aborted.load() && buffer.empty();
 
     nlohmann::json out;
     out["module"] = "sync";
@@ -305,10 +338,16 @@ nlohmann::json run_realtime(const SyncConfig& cfg) {
         {"no_overflow", !overflow},
         {"no_underflow", !underflow},
         {"no_deadlock", true},
+        {"balanced_workload", balanced},
+        {"workload_completed", completed},
+        {"produced", produced},
+        {"consumed", consumed},
         {"final_buffer", static_cast<int>(buffer.size())},
     };
     out["explanation"] =
-        "Hilos reales (std::thread) con mutex y condition_variable equivalentes a semáforos empty/full.";
+        "Hilos reales (std::thread) con mutex y condition_variable equivalentes a semáforos empty/full. "
+        "Si el total de ítems producidos no coincide con el consumido, los hilos restantes se abortan "
+        "de forma controlada y se reporta balanced_workload=false en lugar de bloquearse.";
     return out;
 }
 

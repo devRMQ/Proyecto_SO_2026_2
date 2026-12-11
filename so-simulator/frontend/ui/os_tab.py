@@ -39,16 +39,28 @@ from ui.os_widgets import (
     pid_color,
 )
 
-DEFAULT_PROCS = [
-    # pid, nombre, llegada, ráfaga, prioridad, hilos, padre, rol, mem(u), páginas
-    (1, "Init", 0, 8, 3, 1, -1, "normal", 16, 4),
-    (2, "Shell", 1, 6, 2, 2, 1, "normal", 12, 3),
-    (3, "Editor", 2, 10, 1, 3, 2, "normal", 24, 5),
-    (4, "Productor", 0, 6, 2, 1, 1, "producer", 8, 2),
-    (5, "Consumidor", 1, 6, 2, 1, 1, "consumer", 8, 2),
+DEFAULT_ACL = [
+    {"resource": "/kernel/pcb_table", "subject": "admin", "permissions": "rwx"},
+    {"resource": "/datos/proyecto", "subject": "alumno", "permissions": "rw-"},
+    {"resource": "/datos/proyecto", "subject": "invitado", "permissions": "r--"},
 ]
-HEADERS = ["PID", "Nombre", "Lleg.", "Ráf.", "Prior", "Hilos", "Padre", "Rol", "Mem", "Pág."]
+
+DEFAULT_PROCS = [
+    # pid, nombre, llegada, ráfaga, prioridad, hilos, padre, rol, mem(u), páginas,
+    # dueño, recurso, acceso, E/S cada, E/S duración, dispositivo, nodo remoto, operación remota
+    (1, "Init", 0, 8, 3, 1, -1, "normal", 16, 4, "root", "/kernel/pcb_table", "write", 0, 0, "disk", -1, "rpc"),
+    (2, "Shell", 1, 6, 2, 2, 1, "normal", 12, 3, "alumno", "", "read", 0, 0, "disk", 1, "rpc"),
+    (3, "Editor", 2, 10, 1, 3, 2, "normal", 24, 5, "alumno", "/datos/proyecto", "write", 3, 2, "disk", -1, "rpc"),
+    (4, "Productor", 0, 6, 2, 1, 1, "producer", 8, 2, "alumno", "/datos/proyecto", "write", 0, 0, "disk", -1, "rpc"),
+    (5, "Consumidor", 1, 6, 2, 1, 1, "consumer", 8, 2, "alumno", "/datos/proyecto", "read", 0, 0, "disk", -1, "rpc"),
+]
+HEADERS = [
+    "PID", "Nombre", "Lleg.", "Ráf.", "Prior", "Hilos", "Padre", "Rol", "Mem", "Pág.",
+    "Dueño", "Recurso", "Acceso", "E/S c/", "E/S dur", "Disp.", "Nodo", "Op. remota",
+]
 ROLES = ["normal", "producer", "consumer"]
+ACCESS_OPS = ["read", "write", "execute"]
+ROW_DEFAULTS = ["alumno", "", "read", 0, 0, "disk", -1, "rpc"]
 
 
 class OsTab(QWidget):
@@ -91,6 +103,7 @@ class OsTab(QWidget):
         self.summary.setWordWrap(True)
         root.addWidget(self.summary)
 
+        self._acl = [dict(rule) for rule in DEFAULT_ACL]
         self._fill_table(DEFAULT_PROCS)
         self._mem_mode_changed()
 
@@ -110,6 +123,9 @@ class OsTab(QWidget):
         self.total_mem = QSpinBox(); self.total_mem.setRange(8, 512); self.total_mem.setValue(48)
         self.strategy = QComboBox(); self.strategy.addItems(["FIRST_FIT", "BEST_FIT", "WORST_FIT"])
         self.buffer = QSpinBox(); self.buffer.setRange(1, 10); self.buffer.setValue(2)
+        self.io_mode = QComboBox(); self.io_mode.addItems(["dma", "interrupt", "polling"])
+        self.sec_enforce = QCheckBox("Aplicar ACL"); self.sec_enforce.setChecked(True)
+        self.cluster_nodes = QSpinBox(); self.cluster_nodes.setRange(2, 12); self.cluster_nodes.setValue(3)
 
         def put(label, widget, row, col):
             g.addWidget(QLabel(label), row, col * 2)
@@ -125,6 +141,9 @@ class OsTab(QWidget):
         put("Mem. total (u)", self.total_mem, 1, 4)
         put("Asignación", self.strategy, 1, 5)
         put("Buffer prod/cons", self.buffer, 0, 3)
+        put("Modo E/S", self.io_mode, 2, 0)
+        put("Nodos distribuidos", self.cluster_nodes, 2, 1)
+        g.addWidget(self.sec_enforce, 2, 4, 1, 2)
         return box
 
     def _build_player(self) -> QWidget:
@@ -169,10 +188,12 @@ class OsTab(QWidget):
         self.q_pf = ChipRow("ninguno")
         self.q_sem = ChipRow("ninguno")
         self.q_job = ChipRow("ninguno")
+        self.q_io = ChipRow("ninguno")
         qg = QGridLayout()
         qg.setVerticalSpacing(2)
         for r, (lbl, q) in enumerate((("Listos", self.q_ready), ("Fallo de página", self.q_pf),
-                                      ("Semáforo", self.q_sem), ("Esperan memoria", self.q_job))):
+                                      ("Semáforo", self.q_sem), ("Esperan memoria", self.q_job),
+                                      ("Bloq. E/S", self.q_io))):
             name = QLabel(lbl)
             name.setFixedWidth(110)
             qg.addWidget(name, r, 0)
@@ -186,12 +207,13 @@ class OsTab(QWidget):
         self.table = QTableWidget(0, len(HEADERS) + 3)
         self.table.setHorizontalHeaderLabels(HEADERS + ["Estado", "Rest.", "Fallos"])
         hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for fixed in (1, 7, 10):  # Nombre, Rol y Estado se ajustan a su contenido
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setDefaultSectionSize(82)
+        for fixed in (0, 1, 5, 7, 9, 12, 17):  # columnas cortas o descriptivas
             hdr.setSectionResizeMode(fixed, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setMinimumSectionSize(40)
+        hdr.setMinimumSectionSize(38)
         hdr.setStretchLastSection(False)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -226,6 +248,10 @@ class OsTab(QWidget):
         v.addWidget(QLabel("Sincronización (productor-consumidor con semáforos)"))
         self.sync_w = SyncWidget()
         v.addWidget(self.sync_w)
+        self.dist_lbl = QLabel("Clúster distribuido: —")
+        self.dist_lbl.setObjectName("hint")
+        self.dist_lbl.setWordWrap(True)
+        v.addWidget(self.dist_lbl)
         v.addWidget(QLabel("Registro del kernel"))
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -248,12 +274,18 @@ class OsTab(QWidget):
                 except (ValueError, AttributeError):
                     pass
             nxt = max(used, default=0) + 1
-            values = (nxt, f"P{nxt}", 0, 5, 1, 1, -1, "normal", 8, 3)
+            values = [nxt, f"P{nxt}", 0, 5, 1, 1, -1, "normal", 8, 3] + list(ROW_DEFAULTS)
+        vals = list(values)
+        while len(vals) < len(HEADERS):
+            vals.append(ROW_DEFAULTS[len(vals) - 10] if len(vals) >= 10 else "")
         row = self.table.rowCount()
         self.table.insertRow(row)
-        for c, v in enumerate(values):
+        for c, v in enumerate(vals[:len(HEADERS)]):
             if c == 7:
                 cb = QComboBox(); cb.addItems(ROLES); cb.setCurrentText(str(v))
+                self.table.setCellWidget(row, c, cb)
+            elif c == 12:
+                cb = QComboBox(); cb.addItems(ACCESS_OPS); cb.setCurrentText(str(v))
                 self.table.setCellWidget(row, c, cb)
             else:
                 it = QTableWidgetItem(str(v))
@@ -291,12 +323,23 @@ class OsTab(QWidget):
                     return int(it.text())
                 except (ValueError, AttributeError):
                     return d
-            name_it = self.table.item(r, 1)
+
+            def text(c, d=""):
+                w = self.table.cellWidget(r, c)
+                if isinstance(w, QComboBox):
+                    return w.currentText()
+                it = self.table.item(r, c)
+                return it.text() if it else d
+
             procs.append({
-                "pid": num(0, r + 1), "name": name_it.text() if name_it else f"P{r + 1}",
+                "pid": num(0, r + 1), "name": text(1, f"P{r + 1}"),
                 "arrival": num(2), "burst": max(1, num(3, 1)), "priority": num(4, 1), "threads": num(5, 1),
-                "parent_pid": num(6, -1), "role": self.table.cellWidget(r, 7).currentText(),
+                "parent_pid": num(6, -1), "role": text(7, "normal"),
                 "mem_size": max(1, num(8, 8)), "pages": max(1, num(9, 3)),
+                "owner": text(10, "alumno"), "resource": text(11, ""), "access_op": text(12, "read"),
+                "io_every": max(0, num(13, 0)), "io_duration": max(0, num(14, 0)),
+                "io_device": text(15, "disk"), "remote_node": num(16, -1),
+                "remote_op": text(17, "rpc"),
             })
         return {"module": "os", "os": {
             "scheduler": {"algorithm": self.algo.currentText(), "quantum": self.quantum.value(),
@@ -306,6 +349,10 @@ class OsTab(QWidget):
                        "page_fault_penalty": self.penalty.value(), "total_memory": self.total_mem.value(),
                        "strategy": self.strategy.currentText()},
             "sync": {"buffer_size": self.buffer.value()},
+            "io": {"mode": self.io_mode.currentText()},
+            "security": {"enforce": self.sec_enforce.isChecked(),
+                          "acl": [dict(rule) for rule in self._acl]},
+            "distributed": {"nodes": self.cluster_nodes.value()},
             "compare": compare, "processes": procs}}
 
     def _load_file(self):
@@ -331,11 +378,21 @@ class OsTab(QWidget):
         self.total_mem.setValue(int(m.get("total_memory", 48)))
         self.strategy.setCurrentText(m.get("strategy", "FIRST_FIT"))
         self.buffer.setValue(int(o.get("sync", {}).get("buffer_size", 2)))
-        self._fill_table([(p.get("pid", i + 1), p.get("name", f"P{i + 1}"), p.get("arrival", 0), p.get("burst", 1),
-                           p.get("priority", 1), p.get("threads", 1), p.get("parent_pid", -1),
-                           p.get("role", "normal"), p.get("mem_size", 8), p.get("pages", 3))
-                          for i, p in enumerate(o.get("processes", []))])
-        self.notify("Escenario cargado.")
+        self.io_mode.setCurrentText(o.get("io", {}).get("mode", "dma"))
+        self.sec_enforce.setChecked(bool(o.get("security", {}).get("enforce", True)))
+        loaded_acl = o.get("security", {}).get("acl")
+        if isinstance(loaded_acl, list) and loaded_acl:
+            self._acl = [dict(rule) for rule in loaded_acl]
+        self.cluster_nodes.setValue(int(o.get("distributed", {}).get("nodes", 3)))
+        self._fill_table([(
+            p.get("pid", i + 1), p.get("name", f"P{i + 1}"), p.get("arrival", 0), p.get("burst", 1),
+            p.get("priority", 1), p.get("threads", 1), p.get("parent_pid", -1),
+            p.get("role", "normal"), p.get("mem_size", 8), p.get("pages", 3),
+            p.get("owner", "alumno"), p.get("resource", ""), p.get("access_op", "read"),
+            p.get("io_every", 0), p.get("io_duration", 0), p.get("io_device", "disk"),
+            p.get("remote_node", -1), p.get("remote_op", "rpc"),
+        ) for i, p in enumerate(o.get("processes", []))])
+        self.notify("Escenario completo cargado (Módulos 1–6).")
 
     # ------------------------------------------------------------------ simulación y reproducción
     def simulate(self):
@@ -421,8 +478,16 @@ class OsTab(QWidget):
         self.q_pf.set_items([chip(p) for p in f["blocked_pf"]])
         self.q_sem.set_items([(f"{self._name(b['pid'])} ⏳{b['sem']}", b["pid"]) for b in f["blocked_sem"]])
         self.q_job.set_items([chip(p) for p in f["job_queue"]])
+        self.q_io.set_items([(f"{self._name(b['pid'])} 💽{b['remaining']}", b["pid"])
+                             for b in f.get("blocked_io", [])])
         self.mem_w.set_memory(f["memory"])
         self.sync_w.set_sync(f.get("sync", {}))
+        clocks = f.get("lamport_clocks")
+        if clocks:
+            self.dist_lbl.setText("Clúster distribuido · relojes Lamport: " +
+                                  " · ".join(f"N{i}={v}" for i, v in enumerate(clocks)))
+        else:
+            self.dist_lbl.setText("Clúster distribuido: —")
 
         # PCB en vivo
         by_pid = {p["pid"]: p for p in f["procs"]}
@@ -469,6 +534,15 @@ class OsTab(QWidget):
         if s.get("enabled"):
             txt += (f" · sync: producidos {s['produced']}/consumidos {s['consumed']}, "
                     f"{'sin carreras' if s['invariants_ok'] else 'INVARIANTE ROTO'}")
+        io = r.get("io", {})
+        if io.get("enabled"):
+            txt += f" · E/S: {io['total_operations']} ops/{io['interrupts']} IRQ ({io['mode']})"
+        sec = r.get("security", {})
+        if sec.get("enabled"):
+            txt += f" · ACL: {sec['allowed']} permitidos/{sec['denied']} denegados"
+        dist = r.get("distributed", {})
+        if dist.get("enabled"):
+            txt += f" · distribuido: {dist['messages_sent']} mensajes/{dist['nodes']} nodos"
         if r.get("deadlock"):
             txt += " · ⚠ INTERBLOQUEO detectado"
         self.summary.setText(txt)

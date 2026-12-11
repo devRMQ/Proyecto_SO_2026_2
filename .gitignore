@@ -1,12 +1,24 @@
-# Compilados
+# Compilación
 so-simulator/backend/build/
-# Datos generados por la GUI
-so-simulator/shared_data/
+so-simulator/backend/cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+
+# Datos temporales de la GUI
+so-simulator/shared_data/*.json
+
 # Python
 __pycache__/
 *.pyc
+.Python
 .venv/
-# macOS / editores
+venv/
+.env
+
+# Editores y sistema
 .DS_Store
 .idea/
 .vscode/
+*.user

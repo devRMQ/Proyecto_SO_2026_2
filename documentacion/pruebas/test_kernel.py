@@ -14,12 +14,13 @@ CODE = Path(__file__).resolve().parent.parent.parent / "so-simulator"
 BIN = CODE / "backend" / "build" / ("sosim.exe" if os.name == "nt" else "sosim")
 
 
-def run(payload):
+def run(payload, timeout=60):
     with tempfile.TemporaryDirectory() as td:
         inp = Path(td) / "in.json"
         outp = Path(td) / "out.json"
         inp.write_text(json.dumps(payload), encoding="utf-8")
-        r = subprocess.run([str(BIN), "-i", str(inp), "-o", str(outp)], capture_output=True, text=True)
+        r = subprocess.run([str(BIN), "-i", str(inp), "-o", str(outp)],
+                           capture_output=True, text=True, timeout=timeout)
         assert r.returncode == 0, r.stderr
         return json.loads(outp.read_text(encoding="utf-8"))
 
@@ -91,6 +92,64 @@ def test_sync_invariants():
     assert inv["no_overflow"] is True
     assert inv["no_underflow"] is True
     assert inv["no_deadlock"] is True
+
+
+def test_sync_realtime_balanced():
+    data = run({
+        "module": "sync",
+        "sync": {
+            "producers": 2, "consumers": 2, "buffer_size": 3,
+            "items_per_producer": 5, "items_per_consumer": 5, "realtime": True,
+        },
+    })["sync"]
+    inv = data["invariants"]
+    assert inv["balanced_workload"] is True
+    assert inv["workload_completed"] is True
+    assert inv["produced"] == inv["consumed"] == 10
+    assert inv["final_buffer"] == 0
+    assert inv["no_overflow"] and inv["no_underflow"]
+
+
+def test_sync_realtime_unbalanced_does_not_hang():
+    """Regresión: antes los hilos quedaban esperando para siempre."""
+    data = run({
+        "module": "sync",
+        "sync": {
+            "producers": 2, "consumers": 1, "buffer_size": 2,
+            "items_per_producer": 5, "items_per_consumer": 5, "realtime": True,
+        },
+    }, timeout=10)["sync"]
+    inv = data["invariants"]
+    assert inv["balanced_workload"] is False
+    assert inv["no_deadlock"] is True
+    assert inv["consumed"] == 5
+    # Los productores pueden abortar en cuanto el único consumidor termina,
+    # por lo que lo producido está entre 5 y 10 (nunca se cuelga).
+    assert 5 <= inv["produced"] <= 10
+    assert inv["final_buffer"] == inv["produced"] - inv["consumed"]
+
+
+# ------------------------------------------------------------------ Módulo 1: fork/exec e hilos reales
+def test_processes_fork_exec_and_threads():
+    data = run({
+        "module": "processes",
+        "processes": {
+            "workers": 3, "iterations": 2000, "fork_exec": True, "message": "SO-Sim demo",
+        },
+    })["processes"]
+    assert data["implemented"] is True and data["status"] == "ok"
+
+    fork = data["fork_exec"]
+    if os.name != "nt":
+        assert fork["enabled"] is True and fork["ok"] is True
+        assert fork["output"] == "SO-Sim demo"
+        assert fork["child_pid"] > 0 and fork["parent_pid"] != fork["child_pid"]
+
+    threads = data["threads"]
+    assert threads["expected"] == 3 * 2000
+    assert threads["observed"] == threads["expected"]
+    assert threads["mutex_protected"] is True
+    assert len(data["process_tree"]) >= 4
 
 
 # ------------------------------------------------------------------ SO integrado ("os")
@@ -218,6 +277,111 @@ def test_os_thrashing_still_terminates():
             assert d["timeout"] is False and d["metrics"]["completed"] == 7, (frames, rep)
 
 
+
+# ------------------------------------------------------------------ Módulo 4: E/S y Archivos
+def test_io_modes_and_fs():
+    d = run({
+        "module": "io",
+        "io": {
+            "mode": "dma",
+            "buffering": "double",
+            "compare": True,
+            "fs": {
+                "allocation": "indexed",
+                "total_blocks": 24,
+                "files": [
+                    {"name": "kernel.sys", "owner": "root", "permissions": "rwxr-x", "blocks": 4},
+                    {"name": "notas.txt", "owner": "alumno", "permissions": "rw----", "blocks": 3},
+                ],
+                "operations": [
+                    {"op": "read", "user": "alumno", "file": "notas.txt"},
+                    {"op": "read", "user": "invitado", "file": "notas.txt"},
+                    {"op": "write", "user": "alumno", "file": "kernel.sys"},
+                ],
+            },
+        },
+    })["io"]
+    assert d["implemented"] is True and d["status"] == "ok"
+    by_mode = {c["mode"]: c for c in d["comparison"]}
+    assert by_mode["polling"]["cpu_ticks_used"] > by_mode["interrupt"]["cpu_ticks_used"]
+    assert by_mode["interrupt"]["cpu_ticks_used"] > by_mode["dma"]["cpu_ticks_used"]
+    assert by_mode["dma"]["interrupts"] == 3  # 1 IRQ por dispositivo
+
+    fs = d["filesystem"]
+    assert fs["allocation"] == "indexed"
+    assert fs["used_blocks"] == (1 + 4) + (1 + 3)  # bloques de datos + 1 bloque índice por archivo
+    ops = {(o["op"], o["user"], o["file"]): o["allowed"] for o in fs["operations_log"]}
+    assert ops[("READ", "alumno", "notas.txt")] is True
+    assert ops[("READ", "invitado", "notas.txt")] is False
+    assert ops[("WRITE", "alumno", "kernel.sys")] is False
+
+
+# ------------------------------------------------------------------ Módulo 5: Seguridad
+def test_security_auth_acl_crypto():
+    for cipher in ("xor", "aes-demo", "rsa-demo"):
+        d = run({
+            "module": "security",
+            "security": {
+                "cipher": cipher,
+                "plaintext": "SEMAFORO_MUTEX_1",
+                "key": "ClaveSecreta",
+            },
+        })["security"]
+        assert d["implemented"] is True
+        assert d["encryption"]["integrity_verified"] is True
+        assert d["encryption"]["decrypted"] == "SEMAFORO_MUTEX_1"
+        file_demo = d["encryption"]["file_demo"]
+        assert file_demo["written"] is True and file_demo["read"] is True
+        assert file_demo["decrypted_matches"] is True
+        assert file_demo["removed"] is True and file_demo["ok"] is True
+        assert d["metrics"]["auth_success"] >= 2
+        assert d["metrics"]["access_denied"] >= 1
+
+
+# ------------------------------------------------------------------ Módulo 6: Distribuidos
+def test_distributed_lamport_and_rpc():
+    d = run({
+        "module": "distributed",
+        "distributed": {
+            "protocol": "rpc",
+            "nodes": [
+                {"id": 0, "name": "Nodo-0", "status": "online", "latency": 2},
+                {"id": 1, "name": "Nodo-1", "status": "online", "latency": 3},
+                {"id": 2, "name": "Nodo-2", "status": "failed", "latency": 2},
+            ],
+            "messages": [
+                {"from": 0, "to": 1, "protocol": "rpc", "payload": "alloc_frame(5)"},
+                {"from": 0, "to": 2, "protocol": "rpc", "payload": "sync_replica()"},
+            ],
+        },
+    })["distributed"]
+    assert d["implemented"] is True
+    assert d["leader_id"] == 1  # Nodo-2 está caído, líder Bully es Nodo-1
+    assert d["metrics"]["rpcs_completed"] == 1
+    assert d["metrics"]["dropped_packets"] == 1
+    for ev in d["timeline"]:
+        if ev["status"] == "DELIVERED":
+            assert ev["lamport_recv"] > ev["lamport_send"]
+
+
+# ------------------------------------------------------------------ Unión completa ("all" + "os")
+def test_all_modules_integrated():
+    demo_all = json.loads((CODE.parent / "documentacion" / "ejemplos" / "demo_all.json").read_text(encoding="utf-8"))
+    out = run(demo_all)
+    for mod in ("processes", "schedule", "sync", "memory", "io", "security", "distributed"):
+        assert mod in out, f"Falta {mod} en module=all"
+
+    demo_os_full = json.loads((CODE.parent / "documentacion" / "ejemplos" / "demo_os_completo.json").read_text(encoding="utf-8"))
+    os_out = run(demo_os_full)["os"]
+    by_name = {p["name"]: p for p in os_out["processes"]}
+    assert by_name["KernelInit"]["state"] == "TERMINATED"
+    assert by_name["KernelInit"]["io_ops"] >= 1
+    assert by_name["KernelInit"]["rpc_ops"] >= 1
+    assert by_name["Intruso"]["state"] == "SEC_DENIED"
+    assert os_out["io"]["enabled"] is True
+    assert os_out["security"]["denied"] == 1
+    assert os_out["distributed"]["messages_sent"] >= 2
+
 def main():
     if not BIN.exists():
         print("Compila primero el núcleo.", file=sys.stderr)
@@ -226,10 +390,17 @@ def main():
     test_sjf()
     test_fifo_pages()
     test_sync_invariants()
+    test_sync_realtime_balanced()
+    test_sync_realtime_unbalanced_does_not_hang()
+    test_processes_fork_exec_and_threads()
+    test_io_modes_and_fs()
+    test_security_auth_acl_crypto()
+    test_distributed_lamport_and_rpc()
+    test_all_modules_integrated()
     for name, fn in sorted(globals().items()):
         if name.startswith("test_os_") and callable(fn):
             fn()
-    print("OK: laboratorios 1-3 + SO integrado (planificación, memoria, sincronización)")
+    print("OK: todos los módulos 1-6 + SO integrado (planificación, memoria, sincronización, E/S, seguridad, distribuidos)")
     return 0
 
 

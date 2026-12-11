@@ -1,5 +1,17 @@
 {
   "module": "all",
+  "processes": {
+    "workers": 4,
+    "iterations": 5000,
+    "fork_exec": true,
+    "message": "SO-Sim fork/exec OK",
+    "processes": [
+      {"pid": 1, "name": "Init", "parent_pid": -1},
+      {"pid": 2, "name": "Shell", "parent_pid": 1},
+      {"pid": 3, "name": "Editor", "parent_pid": 2},
+      {"pid": 4, "name": "Compilador", "parent_pid": 2}
+    ]
+  },
   "schedule": {
     "algorithm": "RR",
     "quantum": 4,
@@ -40,5 +52,30 @@
       "algorithm": "FIFO",
       "references": [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2, 1, 2, 0, 1, 7, 0, 1]
     }
+  },
+  "io": {
+    "mode": "dma",
+    "buffering": "double",
+    "buffer_size": 4,
+    "compare": true,
+    "devices": [
+      {"name": "NVMe-Disk0", "type": "disk", "bytes": 4096, "block_size": 512, "latency": 2},
+      {"name": "NIC-Eth0", "type": "network", "bytes": 2048, "block_size": 512, "latency": 3}
+    ],
+    "fs": {
+      "allocation": "indexed",
+      "total_blocks": 32
+    }
+  },
+  "security": {
+    "cipher": "aes-demo",
+    "plaintext": "PCB_TOKEN_PID_42",
+    "key": "UNI-FIIS-SO",
+    "max_attempts": 3
+  },
+  "distributed": {
+    "nodes": 4,
+    "protocol": "rpc",
+    "retries": 1
   }
 }

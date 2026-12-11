@@ -20,8 +20,10 @@ STATE_COLORS = {
     "RUNNING": "#22c55e",
     "BLOCKED_PF": "#fb7185",
     "BLOCKED_SEM": "#a78bfa",
+    "BLOCKED_IO": "#fbbf24",
     "TERMINATED": "#475569",
     "REJECTED": "#ef4444",
+    "SEC_DENIED": "#dc2626",
 }
 
 STATE_LABELS = {
@@ -31,8 +33,10 @@ STATE_LABELS = {
     "RUNNING": "Ejecutando",
     "BLOCKED_PF": "Fallo de página",
     "BLOCKED_SEM": "Bloq. semáforo",
+    "BLOCKED_IO": "Bloq. E/S",
     "TERMINATED": "Terminado",
     "REJECTED": "Rechazado",
+    "SEC_DENIED": "Denegado ACL",
 }
 
 

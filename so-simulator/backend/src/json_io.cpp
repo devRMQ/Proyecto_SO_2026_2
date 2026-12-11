@@ -88,7 +88,7 @@ nlohmann::json run_from_input(const nlohmann::json& root, const std::string& mod
     nlohmann::json out;
     out["ok"] = true;
     out["simulator"] = "SO-Sim";
-    out["version"] = "2.0";
+    out["version"] = "2.1";
 
     std::string module = module_override.empty() ? jget<std::string>(root, "module", "all")
                                                  : module_override;
@@ -99,8 +99,9 @@ nlohmann::json run_from_input(const nlohmann::json& root, const std::string& mod
     };
 
     if (module == "all") {
-        // Laboratorios 1-3 (siempre) + SO integrado (solo si el escenario lo trae).
-        for (const char* id : {"schedule", "sync", "memory", "os"}) {
+        // Módulos 1-6 (siempre) + SO integrado (si el escenario lo trae).
+        for (const char* id : {"processes", "schedule", "sync", "memory", "io", "security",
+                               "distributed", "os"}) {
             if (std::string(id) == "os" && !root.contains("os")) continue;
             SimModule* m = ModuleRegistry::instance().find(id);
             if (m && m->implemented()) out[id] = m->run(section_of(id));
