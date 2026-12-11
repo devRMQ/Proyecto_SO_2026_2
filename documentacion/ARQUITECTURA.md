@@ -138,6 +138,89 @@ En cada tick, en este orden:
 
 Cada tick se guarda como *frame* (colas, estados, memoria, semáforos, PCB, `blocked_io`, relojes de Lamport). La GUI solo reproduce esos frames.
 
+### 3.5 Diagramas por módulo
+
+**Memoria (M3): admisión y reemplazo**
+
+```mermaid
+flowchart TD
+    A["Proceso llega"] --> B{"¿Memoria paginada?"}
+    B -- Sí --> C["Asignar páginas virtuales"]
+    C --> D["READY"]
+    B -- No --> E{"¿mem_size ≤ total?"}
+    E -- No --> F["REJECTED"]
+    E -- Sí --> G{"¿Hueco contiguo?"}
+    G -- Sí --> D
+    G -- No --> H["JOB_WAIT<br/>fragmentación externa"]
+    H --> I["Al liberar memoria<br/>reintentar"]
+    I --> G
+    D --> J["Al ejecutar: referencia de página"]
+    J --> K{"¿Página en RAM?"}
+    K -- Sí --> L["Hit"]
+    K -- No --> M["Fallo: elegir víctima<br/>FIFO / LRU / Óptimo"]
+    M --> N["BLOCKED_PF<br/>page_fault_penalty ticks"]
+    N --> D
+```
+
+**E/S (M4): sondeo, interrupción y DMA**
+
+```mermaid
+sequenceDiagram
+    participant P as Proceso
+    participant K as Kernel
+    participant D as Dispositivo
+    P->>K: solicitud de E/S (io_every)
+    K->>P: BLOCKED_IO (io_duration)
+    alt polling
+        loop cada tick
+            K->>D: consultar estado (consume CPU)
+        end
+    else interrupt
+        D-->>K: IRQ por avance
+        K->>K: atender interrupción (overhead parcial)
+    else DMA
+        D->>D: transferir sin CPU
+        D-->>K: 1 IRQ al finalizar
+    end
+    K->>P: READY
+```
+
+**Seguridad (M5): autenticación, ACL y archivo**
+
+```mermaid
+flowchart LR
+    A["Login<br/>usuario + contraseña"] --> B["Hash con sal<br/>comparar"]
+    B -->|falla| C["Registrar intento<br/>bloquear tras N"]
+    B -->|OK| D["Sesión"]
+    D --> E{"ACL:<br/>sujeto + recurso + permiso"}
+    E -->|denegado| F["SEC_DENIED<br/>registrar evento"]
+    E -->|permitido| G["Acceso"]
+    G --> H["Cifrar texto<br/>XOR / AES-demo / RSA-demo"]
+    H --> I["Escribir archivo temporal"]
+    I --> J["Leer archivo"]
+    J --> K["Descifrar y verificar integridad"]
+    K --> L["Eliminar temporal"]
+```
+
+**Distribuidos (M6): RPC, Lamport y Bully**
+
+```mermaid
+sequenceDiagram
+    participant C as Nodo cliente
+    participant S as Nodo servidor
+    participant L as Resto del clúster
+    C->>C: Lamport++ y registrar envío
+    C->>S: RPC / mensaje (latencia)
+    alt nodo disponible
+        S->>S: Lamport = max(local, recibido) + 1
+        S-->>C: respuesta
+        C->>C: Lamport++
+    else nodo caído
+        S--xC: descartar paquete
+        Note over C,L: Bully elige al nodo disponible de mayor ID
+    end
+```
+
 ---
 
 ## 4. Contrato JSON
